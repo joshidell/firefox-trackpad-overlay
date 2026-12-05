@@ -1,0 +1,1683 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>APP_NAME</title>
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="APP_NAME">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <link rel="stylesheet" href="../trackpad.css">
+  <style>
+    body { margin: 0; background: #111; color: #eee; font-family: sans-serif; }
+    #noVNC_container { width: 640px; height: 360px; background: #222; }
+    #screen { width: 640px; height: 360px; background: #333; display: block; }
+    #report { white-space: pre-wrap; padding: 12px; font: 13px/1.4 ui-monospace, monospace; }
+    .pass { color: #4ade80; }
+    .fail { color: #f87171; }
+    #noVNC_fallback_error { display: none; }
+    #noVNC_fallback_error.noVNC_open { display: block; position: fixed; inset: 0; background: rgba(180,0,0,0.85); color: #fff; z-index: 2147483646; padding: 24px; }
+  </style>
+  <script>window.FFPAD_TEST = true;</script>
+</head>
+<body>
+  <div id="noVNC_fallback_error" class="noVNC_center">
+    <div>
+      <div>Unexpected error encountered:</div>
+      <br>
+      <div id="noVNC_fallback_errormsg"></div>
+    </div>
+  </div>
+  <div id="noVNC_control_bar_anchor"></div>
+  <div id="noVNC_container">
+    <canvas id="screen" width="1280" height="720"></canvas>
+  </div>
+  <pre id="report">running…</pre>
+  <script>
+    (function () {
+      var canvas = document.getElementById("screen");
+      var events = [];
+      var SCALE = 0.5; // 1280x720 fb shown at 640x360 CSS
+
+      var cursorCanvas = document.createElement("canvas");
+      cursorCanvas.style.position = "fixed";
+      cursorCanvas.style.zIndex = "65535";
+      cursorCanvas.style.pointerEvents = "none";
+      cursorCanvas.style.userSelect = "none";
+      cursorCanvas.style.webkitUserSelect = "none";
+      cursorCanvas.style.visibility = "hidden";
+      cursorCanvas.style.left = "0px";
+      cursorCanvas.style.top = "0px";
+      document.body.appendChild(cursorCanvas);
+
+      var mockCursor = {
+        _canvas: cursorCanvas,
+        _position: { x: 0, y: 0 },
+        _hotSpot: { x: 0, y: 0 },
+        _updatePosition: function () {
+          this._canvas.style.left = this._position.x + "px";
+          this._canvas.style.top = this._position.y + "px";
+        },
+        _showCursor: function () {
+          if (this._canvas.style.visibility === "hidden") {
+            this._canvas.style.visibility = "";
+          }
+        },
+        _hideCursor: function () {
+          if (this._canvas.style.visibility !== "hidden") {
+            this._canvas.style.visibility = "hidden";
+          }
+        },
+        _shouldShowCursor: function (target) {
+          if (!target) return false;
+          if (target === this._target || target === canvas) return true;
+          if (this._target && this._target.contains && this._target.contains(target)) {
+            return window.getComputedStyle(target).cursor === "none";
+          }
+          return false;
+        },
+        _updateVisibility: function (target) {
+          if (this._shouldShowCursor(target)) this._showCursor();
+          else this._hideCursor();
+        },
+        change: function (rgba, hotx, hoty, w, h) {
+          hotx = hotx || 0;
+          hoty = hoty || 0;
+          if (!w || !h) {
+            this._canvas.width = 0;
+            this._canvas.height = 0;
+            this._position.x = this._position.x + this._hotSpot.x;
+            this._position.y = this._position.y + this._hotSpot.y;
+            this._hotSpot.x = 0;
+            this._hotSpot.y = 0;
+            return;
+          }
+          this._position.x = this._position.x + this._hotSpot.x - hotx;
+          this._position.y = this._position.y + this._hotSpot.y - hoty;
+          this._hotSpot.x = hotx;
+          this._hotSpot.y = hoty;
+          this._canvas.width = w;
+          this._canvas.height = h;
+          this._updatePosition();
+        },
+        move: function (clientX, clientY) {
+          if (window.visualViewport) {
+            this._position.x = clientX + (window.visualViewport.offsetLeft || 0);
+            this._position.y = clientY + (window.visualViewport.offsetTop || 0);
+          } else {
+            this._position.x = clientX;
+            this._position.y = clientY;
+          }
+          this._updatePosition();
+          var target = document.elementFromPoint(clientX, clientY);
+          this._updateVisibility(target);
+        },
+        _handleMouseMove: function (event) {
+          this._updateVisibility(event.target);
+          this._position.x = event.clientX - this._hotSpot.x;
+          this._position.y = event.clientY - this._hotSpot.y;
+          this._updatePosition();
+        },
+        _target: canvas
+      };
+
+      window.UI = {
+        rfb: {
+          _rfbConnectionState: "connected",
+          _viewOnly: false,
+          _canvas: canvas,
+          _fbWidth: 1280,
+          _fbHeight: 720,
+          _mousePos: { x: 0, y: 0 },
+          _mouseButtonMask: 0,
+          focusOnClick: true,
+          showDotCursor: false,
+          _showDotCursor: false,
+          _cursorImage: { rgbaPixels: new Uint8Array(), w: 0, h: 0, hotx: 0, hoty: 0 },
+          _cursor: mockCursor,
+          _display: {
+            scale: SCALE,
+            width: 1280,
+            height: 720,
+            _viewportLoc: { x: 0, y: 0, w: 1280, h: 720 },
+            absX: function (x) { return Math.round(x / SCALE); },
+            absY: function (y) { return Math.round(y / SCALE); }
+          },
+          sendKey: function (keysym, code, down) {
+            events.push({ type: "key", keysym: keysym, code: code, down: down });
+          },
+          clipboardPasteFrom: function (text) {
+            events.push({ type: "clip", text: text });
+          },
+          _sendMouse: function (x, y, mask) {
+            var fbX = this._display.absX(x);
+            var fbY = this._display.absY(y);
+            events.push({ type: "pointer", x: x, y: y, mask: mask, fbX: fbX, fbY: fbY });
+          },
+          sendPointerEvent: null,
+          focus: function () {},
+          blur: function () {},
+          addEventListener: function () {},
+          removeEventListener: function () {}
+        }
+      };
+
+      window.__FFPAD_EVENTS = events;
+
+      function sleep(ms) {
+        return new Promise(function (r) { setTimeout(r, ms); });
+      }
+
+      function TouchSession(target) {
+        this.target = target;
+        this.active = new Map();
+      }
+      TouchSession.prototype._touch = function (p) {
+        var obj = {
+          identifier: p.id,
+          target: this.target,
+          clientX: p.x,
+          clientY: p.y,
+          screenX: p.x,
+          screenY: p.y,
+          pageX: p.x,
+          pageY: p.y,
+          radiusX: 1,
+          radiusY: 1,
+          rotationAngle: 0,
+          force: 1
+        };
+        try {
+          if (typeof Touch === "function") return new Touch(obj);
+        } catch (e) {}
+        return obj;
+      };
+      TouchSession.prototype._fire = function (type, changedPts) {
+        var self = this;
+        var changed = changedPts.map(function (p) { return self._touch(p); });
+        if (type === "touchstart" || type === "touchmove") {
+          changedPts.forEach(function (p) {
+            self.active.set(p.id, p);
+          });
+        } else {
+          changedPts.forEach(function (p) { self.active.delete(p.id); });
+        }
+        var allPts = [];
+        self.active.forEach(function (p) { allPts.push(p); });
+        var all = allPts.map(function (p) { return self._touch(p); });
+        function list(arr) {
+          var x = arr.slice();
+          x.item = function (i) { return x[i]; };
+          return x;
+        }
+        var ev = null;
+        try {
+          if (typeof TouchEvent === "function") {
+            ev = new TouchEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              touches: all,
+              targetTouches: all,
+              changedTouches: changed
+            });
+          }
+        } catch (e) {
+          ev = null;
+        }
+        if (!ev) {
+          ev = new Event(type, { bubbles: true, cancelable: true, composed: true });
+          Object.defineProperty(ev, "touches", { value: list(all), configurable: true });
+          Object.defineProperty(ev, "targetTouches", { value: list(all), configurable: true });
+          Object.defineProperty(ev, "changedTouches", { value: list(changed), configurable: true });
+        }
+        self.target.dispatchEvent(ev);
+      };
+      TouchSession.prototype.start = function (pts) { this._fire("touchstart", pts); };
+      TouchSession.prototype.move = function (pts) { this._fire("touchmove", pts); };
+      TouchSession.prototype.end = function (pts) { this._fire("touchend", pts); };
+
+      var results = [];
+      function pass(name, extra) {
+        results.push({ name: name, ok: true, extra: extra || "" });
+      }
+      function fail(name, extra) {
+        results.push({ name: name, ok: false, extra: extra || "" });
+      }
+      function assert(name, cond, extra) {
+        if (cond) pass(name, extra);
+        else fail(name, extra);
+      }
+
+      function pointers() {
+        return events.filter(function (e) { return e.type === "pointer"; });
+      }
+      function keys() {
+        return events.filter(function (e) { return e.type === "key"; });
+      }
+
+      var started = false;
+      async function run() {
+        if (started) return;
+        started = true;
+        var api = window.FirefoxTrackpad;
+        assert("API present", !!(api && api.init && api.getRFB));
+        assert("RFB hooked via window.UI.rfb", api.getRFB() === window.UI.rfb);
+        assert("sendPointer uses _sendMouse", typeof window.UI.rfb._sendMouse === "function");
+
+        api.setMode("trackpad", false);
+        api.setSpeed(1);
+        api.setReverseScroll(false);
+        api.setScrollSpeed(1.25);
+        assert("mode is trackpad", api.getMode() === "trackpad");
+        assert("version 1.5.0", api.version === "1.5.0", String(api.version));
+        var bootC = api.getCursor();
+        assert(
+          "initial cursor is fb center",
+          bootC && bootC.x === 640 && bootC.y === 360,
+          JSON.stringify(bootC)
+        );
+
+        var title = document.title;
+        assert("PWA title Firefox Trackpad", title === "Firefox Trackpad", title);
+
+        var apple = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+        assert("apple-mobile-web-app-title", apple && apple.getAttribute("content") === "Firefox Trackpad");
+        assert("apple-mobile-web-app-capable", !!document.querySelector('meta[name="apple-mobile-web-app-capable"]'));
+
+        var tb = document.getElementById("ffpad-toolbar");
+        assert("toolbar exists", !!tb);
+        var kbBtn = tb && tb.querySelector(".ffpad-kb");
+        assert("big Keyboard button", !!(kbBtn && kbBtn.getBoundingClientRect().width >= 80));
+
+        function fresh() {
+          api.resetGesture();
+          events.length = 0;
+        }
+
+        // --- relative drag ---
+        fresh();
+        api.setCursor(200, 200);
+        events.length = 0;
+        var ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 80, y: 80 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 120, y: 95 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 160, y: 110 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: 160, y: 110 }]);
+        var pts = pointers();
+        var moved = pts.filter(function (e) { return e.mask === 0; });
+        var last = moved[moved.length - 1];
+        assert("drag emits pointer events", moved.length >= 1, "count=" + moved.length);
+        assert(
+          "drag is relative (cursor moved right from 200)",
+          last && last.fbX > 200,
+          last ? ("fbX=" + last.fbX + " fbY=" + last.fbY) : "no events"
+        );
+        assert(
+          "drag does not left-click",
+          pts.every(function (e) { return (e.mask & 1) === 0; }),
+          JSON.stringify(pts.map(function (e) { return e.mask; }))
+        );
+
+        // --- single tap = left click at CURRENT cursor, not finger ---
+        fresh();
+        api.setCursor(640, 360);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 40, y: 40 }]);
+        await sleep(40);
+        ts.end([{ id: 0, x: 40, y: 40 }]);
+        await sleep(20);
+        pts = pointers();
+        var down = pts.find(function (e) { return e.mask === 1; });
+        var up = pts.find(function (e) { return e.mask === 0; });
+        assert("tap left-click down", !!down, JSON.stringify(pts));
+        assert("tap left-click up", !!up);
+        assert(
+          "tap clicks at cursor not finger",
+          down && Math.abs(down.fbX - 640) <= 2 && Math.abs(down.fbY - 360) <= 2,
+          down ? ("fb=" + down.fbX + "," + down.fbY) : "missing"
+        );
+
+        // --- two-finger tap = right click ---
+        fresh();
+        api.setCursor(100, 100);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 200, y: 80 }, { id: 1, x: 240, y: 80 }]);
+        await sleep(40);
+        ts.end([{ id: 0, x: 200, y: 80 }, { id: 1, x: 240, y: 80 }]);
+        await sleep(20);
+        pts = pointers();
+        var rdown = pts.find(function (e) { return e.mask === 4; });
+        assert("two-finger tap right-click", !!rdown, JSON.stringify(pts.map(function (e) { return e.mask; })));
+
+        // --- two-finger drag = wheel ---
+        fresh();
+        api.setCursor(300, 300);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 180, y: 100 }, { id: 1, x: 220, y: 100 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 180, y: 170 }, { id: 1, x: 220, y: 170 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 180, y: 230 }, { id: 1, x: 220, y: 230 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: 180, y: 230 }, { id: 1, x: 220, y: 230 }]);
+        pts = pointers();
+        var wheelDown = pts.filter(function (e) { return e.mask === 16; });
+        var wheelUp = pts.filter(function (e) { return e.mask === 8; });
+        assert(
+          "two-finger drag sends wheel",
+          wheelDown.length + wheelUp.length >= 1,
+          "down=" + wheelDown.length + " up=" + wheelUp.length + " masks=" +
+            JSON.stringify(pts.map(function (e) { return e.mask; }))
+        );
+
+        // --- double-tap-and-hold-drag = click-drag ---
+        fresh();
+        api.setCursor(250, 250);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 70, y: 70 }]);
+        await sleep(40);
+        ts.end([{ id: 0, x: 70, y: 70 }]);
+        await sleep(100);
+        ts.start([{ id: 1, x: 72, y: 72 }]);
+        await sleep(40);
+        ts.move([{ id: 1, x: 130, y: 100 }]);
+        await sleep(20);
+        ts.move([{ id: 1, x: 190, y: 120 }]);
+        await sleep(20);
+        ts.end([{ id: 1, x: 190, y: 120 }]);
+        pts = pointers();
+        var masks = pts.map(function (e) { return e.mask; });
+        var heldAway = pts.filter(function (e) {
+          return e.mask === 1 && (Math.abs(e.fbX - 250) > 8 || Math.abs(e.fbY - 250) > 8);
+        });
+        assert(
+          "double-tap-hold-drag holds left button",
+          heldAway.length >= 1,
+          "heldAway=" + heldAway.length + " masks=" + JSON.stringify(masks) +
+            " debug=" + JSON.stringify(api._debug())
+        );
+
+        // --- keyboard forwarding ---
+        events.length = 0;
+        await api.typeText("Hi\n", 0);
+        var ks = keys();
+        var keysyms = ks.map(function (e) { return e.keysym; });
+        assert("type H", keysyms.indexOf(0x48) !== -1 || keysyms.indexOf(0x68) !== -1, JSON.stringify(keysyms));
+        assert("type i", keysyms.indexOf(0x69) !== -1 || keysyms.indexOf(0x49) !== -1);
+        assert("type Enter", keysyms.indexOf(0xff0d) !== -1);
+
+        events.length = 0;
+        api.openKeyboard();
+        var kb = document.getElementById("ffpad-kb");
+        assert("keyboard textarea focused path exists", !!kb);
+        kb.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true, cancelable: true }));
+        kb.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        kb.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+        kb.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true, cancelable: true }));
+        kb.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+        kb.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+        kb.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+        ks = keys();
+        var codes = ks.map(function (e) { return e.code; });
+        assert("Backspace forwarded", codes.indexOf("Backspace") !== -1, JSON.stringify(codes));
+        assert("Enter forwarded", codes.indexOf("Enter") !== -1);
+        assert("Tab forwarded", codes.indexOf("Tab") !== -1);
+        assert("ArrowLeft forwarded", codes.indexOf("ArrowLeft") !== -1);
+        assert("ArrowUp forwarded", codes.indexOf("ArrowUp") !== -1);
+        assert("ArrowRight forwarded", codes.indexOf("ArrowRight") !== -1);
+        assert("ArrowDown forwarded", codes.indexOf("ArrowDown") !== -1);
+
+        events.length = 0;
+        kb.value = "________Z";
+        kb.dispatchEvent(new Event("input", { bubbles: true }));
+        ks = keys();
+        assert(
+          "input letter Z forwarded",
+          ks.some(function (e) { return e.keysym === 0x5a; }),
+          JSON.stringify(ks)
+        );
+
+        // --- paste clipboard API ---
+        events.length = 0;
+        api.pasteViaClipboard("abc");
+        assert(
+          "clipboardPasteFrom called",
+          events.some(function (e) { return e.type === "clip" && e.text === "abc"; })
+        );
+        assert(
+          "Ctrl+V keysyms sent",
+          events.some(function (e) { return e.type === "key" && e.keysym === 0xffe3; }) &&
+            events.some(function (e) { return e.type === "key" && e.keysym === 0x76; })
+        );
+
+        // --- pinch local zoom ---
+        ts = new TouchSession(canvas);
+        var z0 = api.getZoom().zoom;
+        ts.start([{ id: 0, x: 200, y: 160 }, { id: 1, x: 240, y: 160 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 160, y: 160 }, { id: 1, x: 300, y: 160 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: 160, y: 160 }, { id: 1, x: 300, y: 160 }]);
+        var z1 = api.getZoom().zoom;
+        assert("pinch increases local zoom", z1 > z0, "z0=" + z0 + " z1=" + z1);
+        api.resetZoom();
+        assert("reset zoom", api.getZoom().zoom === 1);
+
+        // --- mode persist ---
+        api.setMode("touch");
+        assert("touch mode", api.getMode() === "touch");
+        api.setMode("trackpad");
+        assert("trackpad restored", api.getMode() === "trackpad");
+
+        // --- cursor mapping uses scale ---
+        events.length = 0;
+        api.setCursor(100, 50);
+        pts = pointers();
+        var p = pts[pts.length - 1];
+        assert(
+          "canvas coords consider scale (fb 100 -> canvas 50)",
+          p && Math.abs(p.x - 50) < 1 && Math.abs(p.fbX - 100) < 1,
+          p ? JSON.stringify(p) : "none"
+        );
+
+        // --- cycle 1: delayed framebuffer, clamp, resize ---
+        var rfb = window.UI.rfb;
+        var savedFb = {
+          w: rfb._fbWidth,
+          h: rfb._fbHeight,
+          dw: rfb._display.width,
+          dh: rfb._display.height,
+          st: rfb._rfbConnectionState
+        };
+        api._resetFbCursor();
+        rfb._fbWidth = 0;
+        rfb._fbHeight = 0;
+        rfb._display.width = 0;
+        rfb._display.height = 0;
+        rfb._rfbConnectionState = "connecting";
+        api.syncFramebuffer();
+        var pre = api.getCursor();
+        var preDbg = api._debug();
+        assert(
+          "cursor does not use 1920x1080 fallback before fb known",
+          preDbg.cursorInited === false && !(pre.x === 960 && pre.y === 540),
+          JSON.stringify(pre) + " inited=" + preDbg.cursorInited
+        );
+
+        rfb._rfbConnectionState = "connected";
+        rfb._fbWidth = 430;
+        rfb._fbHeight = 900;
+        rfb._display.width = 430;
+        rfb._display.height = 900;
+        api.syncFramebuffer();
+        var mid = api.getCursor();
+        assert(
+          "cursor inits to fb center after connect",
+          mid.x === 215 && mid.y === 450,
+          JSON.stringify(mid)
+        );
+
+        api.setCursor(960, 540);
+        var clamped = api.getCursor();
+        assert(
+          "cursor clamps to framebuffer",
+          clamped.x === 429 && clamped.y === 540,
+          JSON.stringify(clamped)
+        );
+
+        rfb._fbWidth = 200;
+        rfb._fbHeight = 200;
+        rfb._display.width = 200;
+        rfb._display.height = 200;
+        api.syncFramebuffer();
+        var resized = api.getCursor();
+        assert(
+          "framebuffer resize re-centers out-of-range cursor",
+          resized.x === 100 && resized.y === 100,
+          JSON.stringify(resized)
+        );
+
+        rfb._fbWidth = savedFb.w;
+        rfb._fbHeight = savedFb.h;
+        rfb._display.width = savedFb.dw;
+        rfb._display.height = savedFb.dh;
+        rfb._rfbConnectionState = savedFb.st;
+        api.syncFramebuffer();
+        api.setCursor(640, 360);
+
+        // --- cycle 1: natural / reverse two-finger scroll ---
+        api.setReverseScroll(false);
+        api.setScrollSpeed(1);
+        fresh();
+        api.setCursor(300, 300);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 180, y: 240 }, { id: 1, x: 220, y: 240 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 180, y: 160 }, { id: 1, x: 220, y: 160 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 180, y: 80 }, { id: 1, x: 220, y: 80 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: 180, y: 80 }, { id: 1, x: 220, y: 80 }]);
+        pts = pointers();
+        var natDown = pts.filter(function (e) { return e.mask === 16; });
+        var natUp = pts.filter(function (e) { return e.mask === 8; });
+        assert(
+          "natural scroll: fingers up sends wheel-down",
+          natDown.length >= 1 && natUp.length === 0,
+          "down=" + natDown.length + " up=" + natUp.length + " masks=" +
+            JSON.stringify(pts.map(function (e) { return e.mask; }))
+        );
+
+        fresh();
+        api.setCursor(300, 300);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 240, y: 180 }, { id: 1, x: 240, y: 220 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 80, y: 180 }, { id: 1, x: 80, y: 220 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: 80, y: 180 }, { id: 1, x: 80, y: 220 }]);
+        pts = pointers();
+        var natRight = pts.filter(function (e) { return e.mask === 64; });
+        var natLeft = pts.filter(function (e) { return e.mask === 32; });
+        assert(
+          "natural scroll: fingers left sends wheel-right",
+          natRight.length >= 1 && natLeft.length === 0,
+          "right=" + natRight.length + " left=" + natLeft.length + " masks=" +
+            JSON.stringify(pts.map(function (e) { return e.mask; }))
+        );
+
+        api.setReverseScroll(true);
+        fresh();
+        api.setCursor(300, 300);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 180, y: 240 }, { id: 1, x: 220, y: 240 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 180, y: 80 }, { id: 1, x: 220, y: 80 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: 180, y: 80 }, { id: 1, x: 220, y: 80 }]);
+        pts = pointers();
+        var revUp = pts.filter(function (e) { return e.mask === 8; });
+        var revDown = pts.filter(function (e) { return e.mask === 16; });
+        assert(
+          "reverse scroll setting inverts wheel",
+          revUp.length >= 1 && revDown.length === 0,
+          "up=" + revUp.length + " down=" + revDown.length + " masks=" +
+            JSON.stringify(pts.map(function (e) { return e.mask; }))
+        );
+        assert(
+          "reverse scroll persisted",
+          localStorage.getItem("ffpad.reverseScroll") === "1"
+        );
+        api.setReverseScroll(false);
+        api.setScrollSpeed(2);
+        assert(
+          "scroll speed persisted",
+          localStorage.getItem("ffpad.scrollSpeed") === "2"
+        );
+        api.setScrollSpeed(1.25);
+
+        assert("settings has reverse scroll checkbox", !!document.querySelector(".ffpad-reverse-scroll"));
+        assert("settings has scroll speed slider", !!document.querySelector(".ffpad-scroll-speed"));
+        assert("settings has center cursor button", !!document.querySelector(".ffpad-center"));
+
+        api.setCursor(10, 10);
+        document.querySelector(".ffpad-center").click();
+        var centered = api.getCursor();
+        assert(
+          "center cursor moves to fb center",
+          centered.x === 640 && centered.y === 360,
+          JSON.stringify(centered)
+        );
+
+        var ta = document.querySelector("#ffpad-paste textarea");
+        var taCs = ta && window.getComputedStyle(ta);
+        assert(
+          "paste textarea is 16px",
+          taCs && parseFloat(taCs.fontSize) >= 16,
+          taCs ? "fontSize=" + taCs.fontSize : "missing"
+        );
+        assert(
+          "paste textarea at least 3 lines",
+          taCs && parseFloat(taCs.minHeight) >= 48,
+          taCs ? "minHeight=" + taCs.minHeight : "missing"
+        );
+
+        // --- cycle 1: paste/settings panels stay on-screen ---
+        function closePanels() {
+          var pasteEl = document.getElementById("ffpad-paste");
+          var setEl = document.getElementById("ffpad-settings");
+          if (pasteEl && pasteEl.classList.contains("ffpad-open")) {
+            document.querySelector(".ffpad-paste").click();
+          }
+          if (setEl && setEl.classList.contains("ffpad-open")) {
+            document.querySelector(".ffpad-gear").click();
+          }
+        }
+        closePanels();
+        api.placeToolbar(18, 760);
+        await sleep(30);
+        document.querySelector(".ffpad-paste").click();
+        await sleep(40);
+        api.layoutPanels();
+        var pasteEl = document.getElementById("ffpad-paste");
+        var rowEl = document.querySelector("#ffpad-toolbar .ffpad-row");
+        var pr = pasteEl.getBoundingClientRect();
+        var rowR = rowEl.getBoundingClientRect();
+        var vw = window.innerWidth;
+        var vh = window.innerHeight;
+        assert("paste sheet open", pasteEl.classList.contains("ffpad-open"));
+        assert(
+          "paste sheet opens fully on-screen",
+          pr.width > 0 && pr.top >= -2 && pr.bottom <= vh + 2 && pr.left >= -2 && pr.right <= vw + 2,
+          JSON.stringify({ top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, vh: vh, vw: vw })
+        );
+        assert(
+          "paste sheet opens above bottom toolbar",
+          pr.bottom <= rowR.top + 6,
+          "paste.bottom=" + pr.bottom + " row.top=" + rowR.top
+        );
+        var typeBtn = pasteEl.querySelector(".ffpad-type");
+        var clipBtn = pasteEl.querySelector(".ffpad-clip");
+        var typeR = typeBtn.getBoundingClientRect();
+        var clipR = clipBtn.getBoundingClientRect();
+        assert(
+          "type keys button in viewport",
+          typeR.top >= 0 && typeR.bottom <= vh && typeR.height > 0,
+          JSON.stringify({ top: typeR.top, bottom: typeR.bottom, vh: vh })
+        );
+        assert(
+          "clipboard button in viewport",
+          clipR.top >= 0 && clipR.bottom <= vh && clipR.height > 0,
+          JSON.stringify({ top: clipR.top, bottom: clipR.bottom, vh: vh })
+        );
+
+        pasteEl.querySelector(".ffpad-paste-box").value = "Hi";
+        events.length = 0;
+        typeBtn.click();
+        await sleep(40);
+        assert("type keys closes paste sheet", !pasteEl.classList.contains("ffpad-open"));
+        assert(
+          "type keys shows toast",
+          document.getElementById("ffpad-toast").classList.contains("ffpad-show")
+        );
+
+        document.querySelector(".ffpad-paste").click();
+        await sleep(30);
+        pasteEl.querySelector(".ffpad-paste-box").value = "abc";
+        clipBtn.click();
+        await sleep(20);
+        assert("clipboard+ctrlv closes paste sheet", !pasteEl.classList.contains("ffpad-open"));
+
+        closePanels();
+        api.placeToolbar(18, 12);
+        await sleep(30);
+        document.querySelector(".ffpad-gear").click();
+        await sleep(40);
+        api.layoutPanels();
+        var setEl = document.getElementById("ffpad-settings");
+        var sr = setEl.getBoundingClientRect();
+        rowR = rowEl.getBoundingClientRect();
+        assert("settings panel open", setEl.classList.contains("ffpad-open"));
+        assert(
+          "settings panel opens fully on-screen",
+          sr.width > 0 && sr.top >= -2 && sr.bottom <= vh + 2 && sr.left >= -2 && sr.right <= vw + 2,
+          JSON.stringify({ top: sr.top, bottom: sr.bottom, left: sr.left, right: sr.right })
+        );
+        assert(
+          "settings opens below top toolbar",
+          sr.top >= rowR.bottom - 6,
+          "settings.top=" + sr.top + " row.bottom=" + rowR.bottom
+        );
+        var centerR = document.querySelector(".ffpad-center").getBoundingClientRect();
+        assert(
+          "center cursor button in viewport",
+          centerR.top >= 0 && centerR.bottom <= vh && centerR.height > 0,
+          JSON.stringify({ top: centerR.top, bottom: centerR.bottom })
+        );
+        closePanels();
+
+        // --- cycle 2: collapsible toolbar ---
+        function isVisiblyHidden(el) {
+          if (!el) return true;
+          var r = el.getBoundingClientRect();
+          var cs = window.getComputedStyle(el);
+          return cs.display === "none" || cs.visibility === "hidden" || r.width < 2 || r.height < 2;
+        }
+        function onScreen(el, slop) {
+          slop = slop == null ? 2 : slop;
+          var r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0 &&
+            r.top >= -slop && r.left >= -slop &&
+            r.bottom <= vh + slop && r.right <= vw + slop;
+        }
+
+        assert(
+          "collapse helpers present",
+          typeof api.collapseToolbar === "function" &&
+            typeof api.expandToolbar === "function" &&
+            typeof api.isToolbarCollapsed === "function" &&
+            typeof api.setToolbarCollapsed === "function"
+        );
+        assert(
+          "toolbar starts expanded",
+          api.isToolbarCollapsed() === false && !tb.classList.contains("ffpad-collapsed")
+        );
+        var collapseBtn = tb.querySelector(".ffpad-collapse");
+        assert(
+          "collapse control is a dedicated button",
+          !!(collapseBtn && collapseBtn.getAttribute("aria-label") === "Collapse toolbar")
+        );
+        assert(
+          "collapse control is not the drag handle",
+          collapseBtn && collapseBtn !== tb.querySelector(".ffpad-handle")
+        );
+
+        localStorage.removeItem("ffpad.toolbarCollapsed");
+        api.init({ forceReinit: true });
+        assert(
+          "default expanded for first-time users",
+          api.isToolbarCollapsed() === false &&
+            localStorage.getItem("ffpad.toolbarCollapsed") !== "1",
+          String(localStorage.getItem("ffpad.toolbarCollapsed"))
+        );
+
+        closePanels();
+        document.querySelector(".ffpad-paste").click();
+        await sleep(30);
+        assert("paste open before collapse", document.getElementById("ffpad-paste").classList.contains("ffpad-open"));
+        collapseBtn.click();
+        await sleep(40);
+        assert("collapseToolbar via chevron", api.isToolbarCollapsed() === true);
+        assert("toolbar has ffpad-collapsed", tb.classList.contains("ffpad-collapsed"));
+        assert(
+          "collapse closes paste panel",
+          !document.getElementById("ffpad-paste").classList.contains("ffpad-open")
+        );
+        document.querySelector(".ffpad-gear").click();
+        await sleep(20);
+        assert(
+          "settings stay closed while collapsed",
+          !document.getElementById("ffpad-settings").classList.contains("ffpad-open")
+        );
+
+        var modeBtn = tb.querySelector(".ffpad-mode");
+        var pasteBtn = tb.querySelector(".ffpad-paste");
+        assert("mode button hidden when collapsed", isVisiblyHidden(modeBtn));
+        assert("Keyboard hidden when collapsed", isVisiblyHidden(kbBtn));
+        assert("Paste hidden when collapsed", isVisiblyHidden(pasteBtn));
+
+        var pill = tb.querySelector(".ffpad-pill");
+        var pillR = pill && pill.getBoundingClientRect();
+        assert("collapsed pill exists", !!pill);
+        assert(
+          "collapsed pill is tappable >= 44px",
+          pillR && pillR.width >= 44 && pillR.height >= 44,
+          pillR ? ("w=" + pillR.width + " h=" + pillR.height) : "missing"
+        );
+        assert(
+          "pill aria-label Expand toolbar",
+          pill && pill.getAttribute("aria-label") === "Expand toolbar"
+        );
+
+        ts = new TouchSession(pill);
+        ts.start([{ id: 0, x: pillR.left + pillR.width / 2, y: pillR.top + pillR.height / 2 }]);
+        await sleep(40);
+        ts.end([{ id: 0, x: pillR.left + pillR.width / 2, y: pillR.top + pillR.height / 2 }]);
+        await sleep(40);
+        assert("tapping the pill expands toolbar", api.isToolbarCollapsed() === false);
+        assert("button row restored after expand", !isVisiblyHidden(kbBtn) && !isVisiblyHidden(pasteBtn) && !isVisiblyHidden(modeBtn));
+
+        api.setToolbarCollapsed(true);
+        assert(
+          "setToolbarCollapsed persists to localStorage",
+          localStorage.getItem("ffpad.toolbarCollapsed") === "1"
+        );
+        api.init({ forceReinit: true });
+        await sleep(40);
+        assert(
+          "collapsed state restored on reinit",
+          api.isToolbarCollapsed() === true && tb.classList.contains("ffpad-collapsed")
+        );
+        api.setToolbarCollapsed(false);
+        assert(
+          "expanded persist writes 0",
+          localStorage.getItem("ffpad.toolbarCollapsed") === "0"
+        );
+        api.init({ forceReinit: true });
+        await sleep(40);
+        assert("expanded state restored on reinit", api.isToolbarCollapsed() === false);
+
+        api.expandToolbar();
+        api.placeToolbar(8, 180);
+        await sleep(20);
+        var before = tb.getBoundingClientRect();
+        var handle = tb.querySelector(".ffpad-handle");
+        var hr = handle.getBoundingClientRect();
+        ts = new TouchSession(handle);
+        ts.start([{ id: 0, x: hr.left + hr.width / 2, y: hr.top + hr.height / 2 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: hr.left + hr.width / 2 + 30, y: hr.top + hr.height / 2 + 70 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: hr.left + hr.width / 2 + 30, y: hr.top + hr.height / 2 + 70 }]);
+        await sleep(20);
+        var after = tb.getBoundingClientRect();
+        assert(
+          "handle drag still moves toolbar",
+          Math.abs(after.top - before.top) > 24,
+          JSON.stringify({ before: { l: before.left, t: before.top }, after: { l: after.left, t: after.top } })
+        );
+        assert("handle drag does not collapse", api.isToolbarCollapsed() === false);
+
+        api.collapseToolbar();
+        await sleep(30);
+        before = tb.getBoundingClientRect();
+        pill = tb.querySelector(".ffpad-pill");
+        pillR = pill.getBoundingClientRect();
+        ts = new TouchSession(pill);
+        ts.start([{ id: 0, x: pillR.left + 28, y: pillR.top + 28 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: pillR.left + 28 + 50, y: pillR.top + 28 + 40 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: pillR.left + 28 + 50, y: pillR.top + 28 + 40 }]);
+        await sleep(20);
+        after = tb.getBoundingClientRect();
+        assert(
+          "pill drag repositions toolbar",
+          Math.abs(after.left - before.left) > 20 && Math.abs(after.top - before.top) > 10,
+          JSON.stringify({ before: { l: before.left, t: before.top }, after: { l: after.left, t: after.top } })
+        );
+        assert("pill drag does not expand", api.isToolbarCollapsed() === true);
+
+        api.placeToolbar(18, 760);
+        await sleep(20);
+        api.collapseToolbar();
+        await sleep(30);
+        assert(
+          "collapsed toolbar stays on-screen after clamp",
+          onScreen(tb),
+          JSON.stringify(tb.getBoundingClientRect())
+        );
+        api.expandToolbar();
+        await sleep(30);
+        assert(
+          "expanded toolbar stays on-screen after clamp",
+          onScreen(tb),
+          JSON.stringify(tb.getBoundingClientRect())
+        );
+
+        api.collapseToolbar();
+        await sleep(20);
+        fresh();
+        api.setCursor(640, 360);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 40, y: 40 }]);
+        await sleep(40);
+        ts.end([{ id: 0, x: 40, y: 40 }]);
+        await sleep(20);
+        pts = pointers();
+        down = pts.find(function (e) { return e.mask === 1; });
+        assert(
+          "trackpad tap still works while toolbar collapsed",
+          down && Math.abs(down.fbX - 640) <= 2 && Math.abs(down.fbY - 360) <= 2,
+          down ? ("fb=" + down.fbX + "," + down.fbY) : JSON.stringify(pts)
+        );
+        api.expandToolbar();
+
+        // --- v1.3.0: real noVNC cursor + opaque Script error. ---
+        function harnessFbToScreen(fbX, fbY) {
+          if (api.fbToScreen) return api.fbToScreen(fbX, fbY);
+          var cv = document.getElementById("screen");
+          var rect = cv.getBoundingClientRect();
+          var vp = rfb._display._viewportLoc;
+          var vw = cv.width || 1;
+          var vh = cv.height || 1;
+          return {
+            x: rect.left + ((fbX - (vp.x || 0)) / vw) * rect.width,
+            y: rect.top + ((fbY - (vp.y || 0)) / vh) * rect.height
+          };
+        }
+        function cursorStyleExpected() {
+          var c = api.getCursor();
+          var p = harnessFbToScreen(c.x, c.y);
+          var hs = rfb._cursor._hotSpot;
+          return { left: p.x - hs.x, top: p.y - hs.y };
+        }
+        function canvasPos() {
+          return {
+            left: parseFloat(rfb._cursor._canvas.style.left),
+            top: parseFloat(rfb._cursor._canvas.style.top),
+            vis: rfb._cursor._canvas.style.visibility
+          };
+        }
+        function circleHidden() {
+          var circle = document.getElementById("ffpad-cursor");
+          if (!circle) return true;
+          var cs = window.getComputedStyle(circle);
+          return (
+            cs.display === "none" ||
+            cs.visibility === "hidden" ||
+            cs.opacity === "0" ||
+            parseFloat(cs.opacity) === 0
+          );
+        }
+        function bannerOpen() {
+          var box = document.getElementById("noVNC_fallback_error");
+          return !!(box && box.classList.contains("noVNC_open"));
+        }
+        function fireError(opts) {
+          var ev;
+          try {
+            ev = new ErrorEvent("error", {
+              message: opts.message,
+              filename: opts.filename == null ? "" : opts.filename,
+              lineno: opts.lineno == null ? 0 : opts.lineno,
+              colno: opts.colno == null ? 0 : opts.colno,
+              error: opts.error || null,
+              bubbles: true,
+              cancelable: true
+            });
+          } catch (e) {
+            ev = new Event("error", { bubbles: true, cancelable: true });
+            try {
+              Object.defineProperty(ev, "message", { value: opts.message });
+              Object.defineProperty(ev, "filename", { value: opts.filename || "" });
+              Object.defineProperty(ev, "lineno", { value: opts.lineno || 0 });
+              Object.defineProperty(ev, "colno", { value: opts.colno || 0 });
+              Object.defineProperty(ev, "error", { value: opts.error || null });
+            } catch (e2) {
+              ev.message = opts.message;
+              ev.filename = opts.filename || "";
+              ev.lineno = opts.lineno || 0;
+            }
+          }
+          window.dispatchEvent(ev);
+        }
+        function opaqueRgba(w, h) {
+          var px = new Uint8ClampedArray(w * h * 4);
+          var i;
+          for (i = 0; i < px.length; i += 4) {
+            px[i] = 0;
+            px[i + 1] = 0;
+            px[i + 2] = 0;
+            px[i + 3] = 255;
+          }
+          return px;
+        }
+
+        api.setMode("trackpad", false);
+        rfb.showDotCursor = false;
+        rfb._cursorImage = { rgbaPixels: new Uint8Array(), w: 0, h: 0, hotx: 0, hoty: 0 };
+        rfb._cursor._hotSpot.x = 0;
+        rfb._cursor._hotSpot.y = 0;
+        await sleep(20);
+        assert(
+          "no #ffpad-cursor circle visible in trackpad mode",
+          circleHidden(),
+          document.getElementById("ffpad-cursor")
+            ? window.getComputedStyle(document.getElementById("ffpad-cursor")).display
+            : "absent"
+        );
+
+        fresh();
+        api.setCursor(200, 200);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 80, y: 80 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 120, y: 95 }]);
+        await sleep(16);
+        ts.move([{ id: 0, x: 160, y: 110 }]);
+        await sleep(16);
+        ts.end([{ id: 0, x: 160, y: 110 }]);
+        await sleep(30);
+        var want = cursorStyleExpected();
+        var got = canvasPos();
+        assert(
+          "after drag, real cursor canvas follows fbToScreen minus hotspot",
+          Math.abs(got.left - want.left) < 2 && Math.abs(got.top - want.top) < 2,
+          JSON.stringify({ got: got, want: want, cursor: api.getCursor() })
+        );
+        assert(
+          "after drag, real cursor canvas is visible",
+          got.vis === "" || got.vis === "visible",
+          "visibility=" + got.vis
+        );
+
+        fresh();
+        api.setCursor(640, 360);
+        events.length = 0;
+        ts = new TouchSession(canvas);
+        ts.start([{ id: 0, x: 40, y: 40 }]);
+        await sleep(40);
+        ts.end([{ id: 0, x: 40, y: 40 }]);
+        await sleep(20);
+        pts = pointers();
+        down = pts.find(function (e) { return e.mask === 1; });
+        assert(
+          "tap clicks at cursor",
+          down && Math.abs(down.fbX - 640) <= 2 && Math.abs(down.fbY - 360) <= 2,
+          down ? ("fb=" + down.fbX + "," + down.fbY) : JSON.stringify(pts)
+        );
+
+        rfb._cursorImage = { rgbaPixels: new Uint8Array(), w: 0, h: 0, hotx: 0, hoty: 0 };
+        api.setCursor(640, 360);
+        var arrowWait = 0;
+        var arrowShown = false;
+        while (arrowWait < 1800) {
+          var arrowEl = document.getElementById("ffpad-arrow");
+          if (arrowEl && window.getComputedStyle(arrowEl).display !== "none") {
+            arrowShown = true;
+            break;
+          }
+          await sleep(100);
+          arrowWait += 100;
+        }
+        var arrowEl = document.getElementById("ffpad-arrow");
+        var arrowCs = arrowEl && window.getComputedStyle(arrowEl);
+        assert(
+          "fallback CSS arrow appears when cursor image is empty",
+          !!(arrowEl && arrowCs && arrowCs.display !== "none"),
+          arrowEl ? ("display=" + arrowCs.display + " waited=" + arrowWait) : "missing"
+        );
+
+        var rgba = opaqueRgba(12, 18);
+        rfb._cursorImage = { rgbaPixels: rgba, w: 12, h: 18, hotx: 4, hoty: 6 };
+        api.setCursor(640, 360);
+        rfb._cursor.change(rgba, 4, 6, 12, 18);
+        await sleep(30);
+        var pScreen = harnessFbToScreen(640, 360);
+        got = canvasPos();
+        assert(
+          "change() with new hotspot keeps position",
+          Math.abs(got.left - (pScreen.x - 4)) < 2 && Math.abs(got.top - (pScreen.y - 6)) < 2,
+          JSON.stringify({ got: got, want: { left: pScreen.x - 4, top: pScreen.y - 6 }, hs: rfb._cursor._hotSpot })
+        );
+        arrowCs = arrowEl && window.getComputedStyle(document.getElementById("ffpad-arrow"));
+        assert(
+          "fallback CSS arrow hidden when real cursor image arrives",
+          !document.getElementById("ffpad-arrow") ||
+            !arrowCs ||
+            arrowCs.display === "none",
+          arrowCs ? arrowCs.display : "absent"
+        );
+
+        api.setMode("touch", false);
+        await sleep(20);
+        rfb._cursor._hideCursor();
+        assert(
+          "switching to Touch mode restores",
+          rfb._cursor._canvas.style.visibility === "hidden",
+          rfb._cursor._canvas.style.visibility
+        );
+        rfb._cursor.move(40, 50);
+        assert(
+          "Touch mode move uses noVNC coords",
+          Math.abs(parseFloat(rfb._cursor._canvas.style.left) - 40) < 2,
+          rfb._cursor._canvas.style.left
+        );
+        api.setMode("trackpad", false);
+        api.setCursor(640, 360);
+        await sleep(20);
+        assert(
+          "trackpad mode re-shows real cursor",
+          rfb._cursor._canvas.style.visibility !== "hidden",
+          rfb._cursor._canvas.style.visibility
+        );
+
+        var banner = document.getElementById("noVNC_fallback_error");
+        var msgEl = document.getElementById("noVNC_fallback_errormsg");
+        if (banner) banner.classList.remove("noVNC_open");
+        if (msgEl) msgEl.innerHTML = "";
+        fireError({
+          message: "Script error.",
+          filename: "",
+          lineno: 0,
+          colno: 0,
+          error: null
+        });
+        await sleep(40);
+        assert(
+          "opaque Script error. does not open the banner",
+          !bannerOpen(),
+          msgEl ? msgEl.textContent : "no msg"
+        );
+
+        if (banner) banner.classList.remove("noVNC_open");
+        if (msgEl) msgEl.innerHTML = "";
+        var origSend = rfb._sendMouse;
+        rfb._sendMouse = function () {
+          throw new Error("injected overlay failure");
+        };
+        try {
+          document.querySelector(".ffpad-left").click();
+        } catch (eThrow) {}
+        await sleep(40);
+        rfb._sendMouse = origSend;
+        assert(
+          "exception in overlay handler does not open the banner",
+          !bannerOpen(),
+          msgEl ? msgEl.textContent : "no msg"
+        );
+
+        // --- v1.4.0: Cache section, hard reload, clear-cache macro, reload app ---
+        function keySeq(list) {
+          return list.map(function (e) {
+            return e.code + ":" + (e.down ? "1" : "0") + ":" + e.keysym;
+          }).join(",");
+        }
+        function modsBalanced(list) {
+          var n = { ControlLeft: 0, ShiftLeft: 0, AltLeft: 0 };
+          var i;
+          for (i = 0; i < list.length; i++) {
+            var c = list[i].code;
+            if (!n.hasOwnProperty(c)) continue;
+            n[c] += list[i].down ? 1 : -1;
+            if (n[c] < 0) return false;
+          }
+          return n.ControlLeft === 0 && n.ShiftLeft === 0 && n.AltLeft === 0;
+        }
+        function toastText() {
+          var t = document.getElementById("ffpad-toast");
+          return t ? t.textContent : "";
+        }
+        var HARD_RELOAD_SEQ = [
+          { keysym: 0xffe3, code: "ControlLeft", down: true },
+          { keysym: 0xffe1, code: "ShiftLeft", down: true },
+          { keysym: 0x0072, code: "KeyR", down: true },
+          { keysym: 0x0072, code: "KeyR", down: false },
+          { keysym: 0xffe1, code: "ShiftLeft", down: false },
+          { keysym: 0xffe3, code: "ControlLeft", down: false }
+        ];
+        var DELETE_COMBO_SEQ = [
+          { keysym: 0xffe3, code: "ControlLeft", down: true },
+          { keysym: 0xffe1, code: "ShiftLeft", down: true },
+          { keysym: 0xffff, code: "Delete", down: true },
+          { keysym: 0xffff, code: "Delete", down: false },
+          { keysym: 0xffe1, code: "ShiftLeft", down: false },
+          { keysym: 0xffe3, code: "ControlLeft", down: false }
+        ];
+        var RETURN_SEQ = [
+          { keysym: 0xff0d, code: "Enter", down: true },
+          { keysym: 0xff0d, code: "Enter", down: false }
+        ];
+
+        api.expandToolbar();
+        closePanels();
+        document.querySelector(".ffpad-gear").click();
+        await sleep(40);
+        api.layoutPanels();
+        var setPanel = document.getElementById("ffpad-settings");
+        var hardBtn = setPanel && setPanel.querySelector(".ffpad-hard-reload");
+        var clearBtn = setPanel && setPanel.querySelector(".ffpad-clear-cache");
+        var reloadBtn = setPanel && setPanel.querySelector(".ffpad-reload-app");
+        var cacheHeading = setPanel && setPanel.querySelector(".ffpad-cache-heading");
+        assert("hard reload button in settings", !!(hardBtn && hardBtn.textContent.indexOf("Hard reload (clear cache)") !== -1));
+        assert("clear site cache button in settings", !!(clearBtn && clearBtn.textContent.indexOf("Clear site cache") !== -1));
+        assert("reload this app button in settings", !!(reloadBtn && reloadBtn.textContent.indexOf("Reload this app") !== -1));
+        assert("cache heading in settings", !!(cacheHeading && cacheHeading.textContent.replace(/^\s+|\s+$/g, "") === "Cache"));
+        assert(
+          "clearCacheMacro / runClearCache / hardReload on API",
+          typeof api.hardReload === "function" &&
+            typeof api.runClearCache === "function" &&
+            !!(api.clearCacheMacro && api.clearCacheMacro.length)
+        );
+        var defMacro = api.clearCacheMacro;
+        assert(
+          "default clearCacheMacro shape",
+          defMacro &&
+            defMacro.length === 5 &&
+            defMacro[0].combo &&
+            defMacro[0].combo.join(",") === "ctrl,shift,Delete" &&
+            defMacro[1].wait === 1500 &&
+            defMacro[2].key === "Return" &&
+            defMacro[3].wait === 1500 &&
+            defMacro[4].combo &&
+            defMacro[4].combo.join(",") === "ctrl,shift,r",
+          JSON.stringify(defMacro)
+        );
+        var hr = hardBtn && hardBtn.getBoundingClientRect();
+        var cr = clearBtn && clearBtn.getBoundingClientRect();
+        var rr = reloadBtn && reloadBtn.getBoundingClientRect();
+        assert(
+          "cache buttons tappable height >= 44px",
+          hr && cr && rr && hr.height >= 44 && cr.height >= 44 && rr.height >= 44,
+          JSON.stringify({ hard: hr && hr.height, clear: cr && cr.height, reload: rr && rr.height })
+        );
+
+        events.length = 0;
+        hardBtn.click();
+        await sleep(20);
+        var sent = keys();
+        assert(
+          "hard reload sends ctrl-shift-r",
+          keySeq(sent) === keySeq(HARD_RELOAD_SEQ),
+          keySeq(sent)
+        );
+        assert(
+          "hard reload closes settings",
+          !document.getElementById("ffpad-settings").classList.contains("ffpad-open")
+        );
+        assert("hard reload toast", toastText() === "Hard reload sent", toastText());
+
+        var shortMacro = [
+          { combo: ["ctrl", "shift", "Delete"] },
+          { wait: 50 },
+          { key: "Return" },
+          { wait: 50 },
+          { combo: ["ctrl", "shift", "r"] }
+        ];
+        api.clearCacheMacro = shortMacro;
+        document.querySelector(".ffpad-gear").click();
+        await sleep(20);
+        events.length = 0;
+        var t0 = Date.now();
+        var clearP = api.runClearCache();
+        await sleep(15);
+        assert("clear cache start toast", toastText() === "Clearing cache…", toastText());
+        assert(
+          "clear-cache button disabled while running",
+          !!(clearBtn && clearBtn.disabled)
+        );
+        await clearP;
+        var elapsed = Date.now() - t0;
+        var afterClear = keys();
+        var wantClear = DELETE_COMBO_SEQ.concat(RETURN_SEQ).concat(HARD_RELOAD_SEQ);
+        assert(
+          "runClearCache sends the macro in order",
+          keySeq(afterClear) === keySeq(wantClear) && elapsed >= 90,
+          "elapsed=" + elapsed + " seq=" + keySeq(afterClear)
+        );
+        assert("runClearCache leaves no modifier down", modsBalanced(afterClear), keySeq(afterClear));
+        assert(
+          "clear cache end toast",
+          toastText() === "Cache cleared — cookies & logins kept",
+          toastText()
+        );
+        assert("clear cache toasts", toastText() === "Cache cleared — cookies & logins kept", toastText());
+        assert(
+          "clear-cache settings closed",
+          !document.getElementById("ffpad-settings").classList.contains("ffpad-open")
+        );
+
+        api.clearCacheMacro = [{ wait: 180 }, { key: "Escape" }];
+        events.length = 0;
+        var pRun = api.runClearCache();
+        await sleep(20);
+        clearBtn.click();
+        api.runClearCache();
+        await pRun;
+        var escKeys = keys().filter(function (e) { return e.code === "Escape" || e.keysym === 0xff1b; });
+        assert(
+          "re-entrant clear-cache tap ignored",
+          escKeys.length === 2,
+          "escape events=" + escKeys.length + " all=" + keySeq(keys())
+        );
+
+        localStorage.setItem("ffpad.clearCacheMacro", JSON.stringify([{ key: "Tab" }]));
+        api.init({ forceReinit: true });
+        await sleep(20);
+        assert(
+          "localStorage macro override works",
+          api.clearCacheMacro &&
+            api.clearCacheMacro.length === 1 &&
+            api.clearCacheMacro[0].key === "Tab",
+          JSON.stringify(api.clearCacheMacro)
+        );
+        events.length = 0;
+        await api.runClearCache();
+        var tabKeys = keys();
+        assert(
+          "localStorage override is executed",
+          tabKeys.length === 2 && tabKeys[0].code === "Tab" && tabKeys[0].keysym === 0xff09,
+          keySeq(tabKeys)
+        );
+
+        localStorage.setItem("ffpad.clearCacheMacro", "{not json");
+        api.init({ forceReinit: true });
+        await sleep(20);
+        assert(
+          "invalid JSON macro override is ignored",
+          api.clearCacheMacro &&
+            api.clearCacheMacro.length === 5 &&
+            api.clearCacheMacro[2] &&
+            api.clearCacheMacro[2].key === "Return",
+          JSON.stringify(api.clearCacheMacro)
+        );
+        localStorage.removeItem("ffpad.clearCacheMacro");
+
+        window.__ffpadReplaced = null;
+        window.__ffpadReplaceLocation = function (url) {
+          window.__ffpadReplaced = url;
+        };
+        var unregCount = 0;
+        var deletedCaches = [];
+        var fakeRegs = [{
+          unregister: function () {
+            unregCount += 1;
+            return Promise.resolve(true);
+          }
+        }];
+        window.__ffpadServiceWorker = {
+          getRegistrations: function () {
+            return Promise.resolve(fakeRegs);
+          }
+        };
+        window.__ffpadCaches = {
+          keys: function () {
+            return Promise.resolve(["ffpad-test-cache"]);
+          },
+          delete: function (k) {
+            deletedCaches.push(k);
+            return Promise.resolve(true);
+          }
+        };
+        reloadBtn.click();
+        await sleep(40);
+        assert("reload-app toast", toastText() === "Reloading app…", toastText());
+        var waitRep = 0;
+        while (window.__ffpadReplaced == null && waitRep < 1600) {
+          await sleep(40);
+          waitRep += 40;
+        }
+        assert(
+          "reload-app unregisters service workers and deletes caches",
+          unregCount >= 1 && deletedCaches.indexOf("ffpad-test-cache") !== -1,
+          JSON.stringify({ unregCount: unregCount, deletedCaches: deletedCaches })
+        );
+        assert(
+          "reload-app replace includes ffpad_reload",
+          typeof window.__ffpadReplaced === "string" &&
+            window.__ffpadReplaced.indexOf("ffpad_reload=") !== -1 &&
+            window.__ffpadReplaced.indexOf(location.pathname) !== -1,
+          String(window.__ffpadReplaced)
+        );
+
+        var keepHash = location.hash || "";
+        history.replaceState(null, "", location.pathname + "?keepme=1&ffpad_reload=123456&also=z" + (keepHash || "#ffpadhash"));
+        api.init({ forceReinit: true });
+        await sleep(20);
+        assert(
+          "ffpad_reload param stripped on load",
+          location.search.indexOf("ffpad_reload") === -1 &&
+            location.search.indexOf("keepme=1") !== -1 &&
+            location.search.indexOf("also=z") !== -1 &&
+            (location.hash === "#ffpadhash" || location.hash === keepHash),
+          location.pathname + location.search + location.hash
+        );
+        history.replaceState(null, "", location.pathname + (keepHash || ""));
+
+        // --- v1.5.0: Page zoom (Ctrl+− / Ctrl+0 / Ctrl+=); panel stays open ---
+        var ZOOM_OUT_SEQ = [
+          { keysym: 0xffe3, code: "ControlLeft", down: true },
+          { keysym: 0x002d, code: "Minus", down: true },
+          { keysym: 0x002d, code: "Minus", down: false },
+          { keysym: 0xffe3, code: "ControlLeft", down: false }
+        ];
+        var ZOOM_RESET_SEQ = [
+          { keysym: 0xffe3, code: "ControlLeft", down: true },
+          { keysym: 0x0030, code: "Digit0", down: true },
+          { keysym: 0x0030, code: "Digit0", down: false },
+          { keysym: 0xffe3, code: "ControlLeft", down: false }
+        ];
+        var ZOOM_IN_SEQ = [
+          { keysym: 0xffe3, code: "ControlLeft", down: true },
+          { keysym: 0x003d, code: "Equal", down: true },
+          { keysym: 0x003d, code: "Equal", down: false },
+          { keysym: 0xffe3, code: "ControlLeft", down: false }
+        ];
+
+        api.expandToolbar();
+        closePanels();
+        document.querySelector(".ffpad-gear").click();
+        await sleep(40);
+        api.layoutPanels();
+        setPanel = document.getElementById("ffpad-settings");
+        var zoomHeading = setPanel && setPanel.querySelector(".ffpad-zoom-heading");
+        var zoomOutBtn = setPanel && setPanel.querySelector(".ffpad-zoom-out");
+        var zoomResetBtn = setPanel && setPanel.querySelector(".ffpad-zoom-reset");
+        var zoomInBtn = setPanel && setPanel.querySelector(".ffpad-zoom-in");
+        var zoomHint = setPanel && setPanel.querySelector(".ffpad-zoom-hint");
+        cacheHeading = setPanel && setPanel.querySelector(".ffpad-cache-heading");
+        assert(
+          "page zoom heading in settings",
+          !!(zoomHeading && zoomHeading.textContent.replace(/^\s+|\s+$/g, "") === "Page zoom")
+        );
+        assert(
+          "zoom out button in settings",
+          !!(zoomOutBtn && zoomOutBtn.textContent.replace(/^\s+|\s+$/g, "") === "Zoom \u2212"),
+          zoomOutBtn ? JSON.stringify(zoomOutBtn.textContent) : "missing"
+        );
+        assert(
+          "zoom reset button in settings",
+          !!(zoomResetBtn && zoomResetBtn.textContent.replace(/^\s+|\s+$/g, "") === "100%"),
+          zoomResetBtn ? JSON.stringify(zoomResetBtn.textContent) : "missing"
+        );
+        assert(
+          "zoom in button in settings",
+          !!(zoomInBtn && zoomInBtn.textContent.replace(/^\s+|\s+$/g, "") === "Zoom +"),
+          zoomInBtn ? JSON.stringify(zoomInBtn.textContent) : "missing"
+        );
+        assert(
+          "page zoom hint in settings",
+          !!(zoomHint && zoomHint.textContent.replace(/^\s+|\s+$/g, "") === "Remembered per site"),
+          zoomHint ? JSON.stringify(zoomHint.textContent) : "missing"
+        );
+        assert(
+          "page zoom section before cache",
+          !!(zoomHeading && cacheHeading &&
+            (zoomHeading.compareDocumentPosition(cacheHeading) & Node.DOCUMENT_POSITION_FOLLOWING)),
+          "pos=" + (zoomHeading && cacheHeading ? zoomHeading.compareDocumentPosition(cacheHeading) : "missing")
+        );
+        assert(
+          "zoom buttons in order",
+          !!(zoomOutBtn && zoomResetBtn && zoomInBtn &&
+            (zoomOutBtn.compareDocumentPosition(zoomResetBtn) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+            (zoomResetBtn.compareDocumentPosition(zoomInBtn) & Node.DOCUMENT_POSITION_FOLLOWING))
+        );
+        assert(
+          "zoomIn / zoomOut / zoomReset on API",
+          typeof api.zoomIn === "function" &&
+            typeof api.zoomOut === "function" &&
+            typeof api.zoomReset === "function"
+        );
+        var zoR = zoomOutBtn && zoomOutBtn.getBoundingClientRect();
+        var zrR = zoomResetBtn && zoomResetBtn.getBoundingClientRect();
+        var ziR = zoomInBtn && zoomInBtn.getBoundingClientRect();
+        assert(
+          "zoom buttons tappable height >= 44px",
+          !!(zoR && zrR && ziR && zoR.height >= 44 && zrR.height >= 44 && ziR.height >= 44),
+          JSON.stringify({ out: zoR && zoR.height, reset: zrR && zrR.height, inn: ziR && ziR.height })
+        );
+        assert(
+          "zoom buttons equal width",
+          !!(zoR && zrR && ziR && Math.abs(zoR.width - zrR.width) < 3 && Math.abs(zrR.width - ziR.width) < 3),
+          JSON.stringify({ out: zoR && zoR.width, reset: zrR && zrR.width, inn: ziR && ziR.width })
+        );
+
+        events.length = 0;
+        zoomOutBtn.click();
+        await sleep(20);
+        sent = keys();
+        assert(
+          "zoom out sends ctrl-minus",
+          keySeq(sent) === keySeq(ZOOM_OUT_SEQ) && sent.length === 4,
+          keySeq(sent)
+        );
+        assert("zoom out toast", toastText() === "Zoom out", toastText());
+        assert(
+          "zoom out leaves settings open",
+          setPanel.classList.contains("ffpad-open")
+        );
+        assert("zoom out leaves no modifier down", modsBalanced(sent), keySeq(sent));
+
+        events.length = 0;
+        zoomResetBtn.click();
+        await sleep(20);
+        sent = keys();
+        assert(
+          "zoom reset sends ctrl-0",
+          keySeq(sent) === keySeq(ZOOM_RESET_SEQ) && sent.length === 4,
+          keySeq(sent)
+        );
+        assert("zoom reset toast", toastText() === "Zoom reset (site default)", toastText());
+        assert(
+          "zoom reset leaves settings open",
+          setPanel.classList.contains("ffpad-open")
+        );
+        assert("zoom reset leaves no modifier down", modsBalanced(sent), keySeq(sent));
+
+        events.length = 0;
+        zoomInBtn.click();
+        await sleep(20);
+        sent = keys();
+        assert(
+          "zoom in sends ctrl-equal",
+          keySeq(sent) === keySeq(ZOOM_IN_SEQ) && sent.length === 4,
+          keySeq(sent)
+        );
+        assert("zoom in toast", toastText() === "Zoom in", toastText());
+        assert(
+          "zoom in leaves settings open",
+          setPanel.classList.contains("ffpad-open")
+        );
+        assert("zoom in leaves no modifier down", modsBalanced(sent), keySeq(sent));
+        assert(
+          "zoom buttons leave settings open",
+          setPanel.classList.contains("ffpad-open")
+        );
+
+        events.length = 0;
+        api.zoomOut();
+        assert("zoomOut() sends ctrl-minus", keySeq(keys()) === keySeq(ZOOM_OUT_SEQ), keySeq(keys()));
+        events.length = 0;
+        api.zoomReset();
+        assert("zoomReset() sends ctrl-0", keySeq(keys()) === keySeq(ZOOM_RESET_SEQ), keySeq(keys()));
+        events.length = 0;
+        api.zoomIn();
+        assert("zoomIn() sends ctrl-equal", keySeq(keys()) === keySeq(ZOOM_IN_SEQ), keySeq(keys()));
+        assert(
+          "zoom API leaves settings open",
+          setPanel.classList.contains("ffpad-open")
+        );
+
+        var setCs = window.getComputedStyle(setPanel);
+        var setRect = setPanel.getBoundingClientRect();
+        assert(
+          "settings panel still on-screen with page zoom",
+          setRect.width > 0 &&
+            setRect.top >= -2 &&
+            setRect.bottom <= window.innerHeight + 2 &&
+            setRect.left >= -2 &&
+            setRect.right <= window.innerWidth + 2,
+          JSON.stringify({
+            top: setRect.top,
+            bottom: setRect.bottom,
+            vh: window.innerHeight,
+            overflowY: setCs.overflowY,
+            maxHeight: setPanel.style.maxHeight,
+            scrollH: setPanel.scrollHeight,
+            clientH: setPanel.clientHeight
+          })
+        );
+        assert(
+          "settings panel scrolls internally",
+          setCs.overflowY === "auto" || setCs.overflowY === "scroll",
+          setCs.overflowY
+        );
+
+        var failed = results.filter(function (r) { return !r.ok; });
+        var summary = {
+          passed: results.filter(function (r) { return r.ok; }).length,
+          failed: failed.length,
+          total: results.length,
+          results: results
+        };
+        window.__FFPAD_TEST_RESULTS = summary;
+        var lines = results.map(function (r) {
+          return (r.ok ? "PASS" : "FAIL") + "  " + r.name + (r.extra ? "  (" + r.extra + ")" : "");
+        });
+        lines.push("");
+        lines.push(failed.length ? "FAILED " + failed.length + "/" + results.length : "ALL PASSED " + results.length);
+        var report = document.getElementById("report");
+        report.textContent = lines.join("\n");
+        report.className = failed.length ? "fail" : "pass";
+        document.title = failed.length ? "FAIL " + failed.length : "PASS " + results.length;
+      }
+
+      function waitReady() {
+        if (window.FirefoxTrackpad && document.getElementById("ffpad-toolbar")) {
+          return run().catch(function (err) {
+            document.getElementById("report").textContent = "EXC " + err + "\n" + err.stack;
+            window.__FFPAD_TEST_RESULTS = { passed: 0, failed: 1, total: 1, error: String(err) };
+          });
+        }
+        setTimeout(waitReady, 30);
+      }
+      window.addEventListener("ffpad-ready", function () {
+        run().catch(function (err) {
+          document.getElementById("report").textContent = "EXC " + err + "\n" + (err && err.stack);
+          window.__FFPAD_TEST_RESULTS = { passed: 0, failed: 1, total: 1, error: String(err) };
+        });
+      });
+      setTimeout(waitReady, 0);
+    })();
+  </script>
+  <script src="../trackpad.js"></script>
+  <script>
+    /* Copy of noVNC app/error-handler.js behavior, registered AFTER trackpad.js
+     * like the real page (module scripts are deferred; classic trackpad.js runs first). */
+    (function () {
+      function handleError(event, err) {
+        try {
+          var msg = document.getElementById("noVNC_fallback_errormsg");
+          if (!msg) return false;
+          if (msg.hasChildNodes()) return false;
+          var text = "";
+          if (event && event.message) text = event.message;
+          else if (err && err.message) text = err.message;
+          else if (err) text = String(err);
+          var div = document.createElement("div");
+          div.classList.add("noVNC_message");
+          div.appendChild(document.createTextNode(text));
+          msg.appendChild(div);
+          if (event && event.filename) {
+            var loc = document.createElement("div");
+            loc.className = "noVNC_location";
+            var locText = event.filename;
+            if (event.lineno) locText += ":" + event.lineno;
+            if (event.colno) locText += ":" + event.colno;
+            loc.appendChild(document.createTextNode(locText));
+            msg.appendChild(loc);
+          }
+          document.getElementById("noVNC_fallback_error").classList.add("noVNC_open");
+          var focusables = document.querySelectorAll("a, button, input, textarea, select, [tabindex]");
+          var i;
+          for (i = 0; i < focusables.length; i++) {
+            if (!focusables[i].hasAttribute("tabindex")) {
+              focusables[i].setAttribute("tabindex", "-1");
+            }
+          }
+        } catch (exc) {}
+        return false;
+      }
+      window.addEventListener("error", function (evt) {
+        handleError(evt, evt.error);
+      });
+      window.addEventListener("unhandledrejection", function (evt) {
+        handleError(evt.reason, evt.reason);
+      });
+    })();
+  </script>
+</body>
+</html>

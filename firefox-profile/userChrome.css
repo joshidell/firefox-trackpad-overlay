@@ -1,0 +1,9 @@
+/* ffpad-narrow: let the Firefox window fit a phone-width display */
+:root, #main-window, :root:not([chromehidden~="toolbar"]) { min-width: 0 !important; }
+#navigator-toolbox, #nav-bar, #nav-bar-customization-target, #TabsToolbar,
+#TabsToolbar-customization-target, #tabbrowser-tabs, #tabbrowser-arrowscrollbox,
+#browser, #tabbrowser-tabbox, #tabbrowser-tabpanels, #appcontent { min-width: 0 !important; }
+#urlbar-container { min-width: 120px !important; width: auto !important; }
+#urlbar { min-width: 0 !important; }
+#search-container { min-width: 0 !important; }
+.tabbrowser-tab:not([pinned]) { min-width: 40px !important; }

@@ -1,0 +1,27 @@
+{
+  "name": "Firefox Trackpad",
+  "short_name": "Firefox Trackpad",
+  "description": "Remote Firefox (jlesage/noVNC) with a trackpad overlay for phone browsers.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1c1b22",
+  "theme_color": "#1c1b22",
+  "icons": [
+    {
+      "src": "apple-touch-icon-180.png?v=UNIQUE_VERSION",
+      "type": "image/png",
+      "sizes": "180x180"
+    },
+    {
+      "src": "android-chrome-192.png?v=UNIQUE_VERSION",
+      "type": "image/png",
+      "sizes": "192x192"
+    },
+    {
+      "src": "android-chrome-512.png?v=UNIQUE_VERSION",
+      "type": "image/png",
+      "sizes": "512x512"
+    }
+  ]
+}
